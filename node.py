@@ -6,6 +6,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Callable, Iterator
+from urllib.parse import urlparse, urlunparse
 
 import httpx
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -20,7 +21,11 @@ CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "256"))
 DATA_DIR = Path(os.getenv("IPFS_DATA_DIR", "./data"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 NODE_URL = os.getenv("NODE_URL", "http://localhost:8000").strip().rstrip("/")
-STATIC_PEER = os.getenv("IPFS_PEER", "").strip().rstrip("/")
+SEED_PEERS = {
+    p.strip().rstrip("/")
+    for p in os.getenv("IPFS_SEEDS", "").split(",")
+    if p.strip()
+}
 USE_DB = bool(DATABASE_URL and psycopg)
 
 BLOCKS_DIR = DATA_DIR / "blocks"
@@ -28,12 +33,9 @@ MANIFESTS_DIR = DATA_DIR / "manifests"
 BLOCKS_DIR.mkdir(parents=True, exist_ok=True)
 MANIFESTS_DIR.mkdir(parents=True, exist_ok=True)
 
-PEERS: set[str] = set()
-KNOWN_PEERS: set[str] = set()
-
-if STATIC_PEER:
-    PEERS.add(STATIC_PEER)
-    KNOWN_PEERS.add(STATIC_PEER)
+KNOWN_PEERS: set[str] = set(SEED_PEERS)
+PEER_LAST_OK: dict[str, float] = {}
+SYNCED_PEERS: set[str] = set()
 
 
 def sha256_hex(data: bytes) -> str:
@@ -75,34 +77,43 @@ def db_connect():
 def init_db():
     if not USE_DB:
         return
+
+    parsed = urlparse(DATABASE_URL)
+    dbname = parsed.path.lstrip("/")
+    admin_url = urlunparse(parsed._replace(path="/postgres"))
+
     for _ in range(30):
         try:
-            with db_connect() as conn:
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS blocks (
-                        node_url TEXT NOT NULL,
-                        cid TEXT NOT NULL,
-                        data BYTEA NOT NULL,
-                        PRIMARY KEY (node_url, cid)
-                    )
-                """)
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS manifests (
-                        node_url TEXT NOT NULL,
-                        cid TEXT NOT NULL,
-                        data JSONB NOT NULL,
-                        PRIMARY KEY (node_url, cid)
-                    )
-                """)
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS nodes (
-                        node_url TEXT PRIMARY KEY,
-                        last_seen TIMESTAMP NOT NULL
-                    )
-                """)
-            return
+            with psycopg.connect(admin_url, autocommit=True) as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM pg_database WHERE datname = %s",
+                    (dbname,),
+                ).fetchone()
+                if not row:
+                    conn.execute(f'CREATE DATABASE "{dbname}"')
+            break
         except Exception:
             time.sleep(1)
+
+    with db_connect() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS blocks (
+                cid TEXT PRIMARY KEY,
+                data BYTEA NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS manifests (
+                cid TEXT PRIMARY KEY,
+                data JSONB NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS peers (
+                node_url TEXT PRIMARY KEY,
+                last_seen TIMESTAMP NOT NULL
+            )
+        """)
 
 
 def block_path(cid: str) -> Path:
@@ -117,8 +128,8 @@ def has_block(cid: str) -> bool:
     if USE_DB:
         with db_connect() as conn:
             row = conn.execute(
-                "SELECT 1 FROM blocks WHERE node_url = %s AND cid = %s",
-                (NODE_URL, cid),
+                "SELECT 1 FROM blocks WHERE cid = %s",
+                (cid,),
             ).fetchone()
             return row is not None
     return block_path(cid).is_file()
@@ -129,11 +140,11 @@ def save_block(cid: str, data: bytes) -> None:
         with db_connect() as conn:
             conn.execute(
                 """
-                INSERT INTO blocks (node_url, cid, data)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (node_url, cid) DO NOTHING
+                INSERT INTO blocks (cid, data)
+                VALUES (%s, %s)
+                ON CONFLICT (cid) DO NOTHING
                 """,
-                (NODE_URL, cid, data),
+                (cid, data),
             )
         return
     p = block_path(cid)
@@ -145,8 +156,8 @@ def load_block(cid: str) -> bytes:
     if USE_DB:
         with db_connect() as conn:
             row = conn.execute(
-                "SELECT data FROM blocks WHERE node_url = %s AND cid = %s",
-                (NODE_URL, cid),
+                "SELECT data FROM blocks WHERE cid = %s",
+                (cid,),
             ).fetchone()
             if row is None:
                 raise KeyError(cid)
@@ -158,8 +169,8 @@ def has_manifest(cid: str) -> bool:
     if USE_DB:
         with db_connect() as conn:
             row = conn.execute(
-                "SELECT 1 FROM manifests WHERE node_url = %s AND cid = %s",
-                (NODE_URL, cid),
+                "SELECT 1 FROM manifests WHERE cid = %s",
+                (cid,),
             ).fetchone()
             return row is not None
     return manifest_path(cid).is_file()
@@ -170,11 +181,11 @@ def save_manifest(cid: str, manifest: dict) -> None:
         with db_connect() as conn:
             conn.execute(
                 """
-                INSERT INTO manifests (node_url, cid, data)
-                VALUES (%s, %s, %s::jsonb)
-                ON CONFLICT (node_url, cid) DO NOTHING
+                INSERT INTO manifests (cid, data)
+                VALUES (%s, %s::jsonb)
+                ON CONFLICT (cid) DO NOTHING
                 """,
-                (NODE_URL, cid, json.dumps(manifest)),
+                (cid, json.dumps(manifest)),
             )
         return
     p = manifest_path(cid)
@@ -186,14 +197,37 @@ def load_manifest(cid: str) -> dict:
     if USE_DB:
         with db_connect() as conn:
             row = conn.execute(
-                "SELECT data FROM manifests WHERE node_url = %s AND cid = %s",
-                (NODE_URL, cid),
+                "SELECT data FROM manifests WHERE cid = %s",
+                (cid,),
             ).fetchone()
             if row is None:
                 raise KeyError(cid)
             data = row[0]
             return data if isinstance(data, dict) else json.loads(data)
     return json.loads(manifest_path(cid).read_text(encoding="utf-8"))
+
+
+def get_all_local_manifests() -> list[tuple[str, dict]]:
+    if USE_DB:
+        with db_connect() as conn:
+            rows = conn.execute("SELECT cid, data FROM manifests").fetchall()
+            result = []
+            for cid, data in rows:
+                manifest = data if isinstance(data, dict) else json.loads(data)
+                result.append((cid, manifest))
+            return result
+    return [
+        (p.stem, json.loads(p.read_text(encoding="utf-8")))
+        for p in MANIFESTS_DIR.glob("*.json")
+    ]
+
+
+def get_all_local_blocks() -> list[tuple[str, bytes]]:
+    if USE_DB:
+        with db_connect() as conn:
+            rows = conn.execute("SELECT cid, data FROM blocks").fetchall()
+            return [(cid, bytes(data)) for cid, data in rows]
+    return [(p.stem, p.read_bytes()) for p in BLOCKS_DIR.glob("*.bin")]
 
 
 def store_file(data: bytes) -> tuple[str, dict]:
@@ -213,24 +247,136 @@ def store_file(data: bytes) -> tuple[str, dict]:
     return manifest_cid, manifest
 
 
-def get_active_peers() -> list[str]:
-    peers = set(PEERS)
+def add_known_peer(url: str) -> bool:
+    url = url.strip().rstrip("/")
+    if not url or url == NODE_URL:
+        return False
+    is_new = url not in KNOWN_PEERS
+    KNOWN_PEERS.add(url)
     if USE_DB:
         try:
             with db_connect() as conn:
-                rows = conn.execute(
+                conn.execute(
                     """
-                    SELECT node_url FROM nodes
-                    WHERE node_url <> %s
-                      AND last_seen > NOW() - INTERVAL '10 seconds'
+                    INSERT INTO peers (node_url, last_seen)
+                    VALUES (%s, NOW())
+                    ON CONFLICT (node_url) DO UPDATE SET last_seen = NOW()
                     """,
-                    (NODE_URL,),
-                ).fetchall()
-                for (url,) in rows:
-                    peers.add(url.rstrip("/"))
+                    (url,),
+                )
         except Exception:
             pass
-    return sorted(peers)
+    return is_new
+
+
+def load_peers_from_db() -> None:
+    if not USE_DB:
+        return
+    try:
+        with db_connect() as conn:
+            rows = conn.execute("SELECT node_url FROM peers").fetchall()
+            for (url,) in rows:
+                if url and url != NODE_URL:
+                    KNOWN_PEERS.add(url.rstrip("/"))
+    except Exception:
+        pass
+
+
+def get_active_peers() -> list[str]:
+    now = time.time()
+    active = []
+    for peer in KNOWN_PEERS:
+        if peer == NODE_URL:
+            continue
+        last = PEER_LAST_OK.get(peer)
+        if last is None or now - last < 15:
+            active.append(peer)
+    return sorted(active)
+
+
+async def register_self(peer: str) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.post(
+                f"{peer}/peers/register",
+                json={"node_url": NODE_URL},
+            )
+            if r.status_code == 200:
+                PEER_LAST_OK[peer] = time.time()
+                for p in r.json().get("peers", []):
+                    add_known_peer(p)
+                return True
+    except httpx.HTTPError:
+        pass
+    return False
+
+
+async def ping_peer(peer: str) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.get(f"{peer}/peers")
+            if r.status_code == 200:
+                PEER_LAST_OK[peer] = time.time()
+                for p in r.json().get("peers", []):
+                    add_known_peer(p)
+                return True
+    except httpx.HTTPError:
+        pass
+    return False
+
+
+async def sync_existing_to_peer(peer: str) -> bool:
+    try:
+        manifests = get_all_local_manifests()
+        blocks = get_all_local_blocks()
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            for cid, manifest in manifests:
+                r = await client.put(f"{peer}/manifests/{cid}", json=manifest)
+                if r.status_code >= 400:
+                    return False
+            for cid, data in blocks:
+                r = await client.put(f"{peer}/blocks/{cid}", content=data)
+                if r.status_code >= 400:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+async def handle_new_peer(peer_url: str, is_new: bool) -> None:
+    if peer_url not in SYNCED_PEERS:
+        if await sync_existing_to_peer(peer_url):
+            SYNCED_PEERS.add(peer_url)
+
+    if is_new:
+        for other in list(KNOWN_PEERS):
+            if other in (NODE_URL, peer_url):
+                continue
+            try:
+                async with httpx.AsyncClient(timeout=3.0) as client:
+                    await client.post(
+                        f"{other}/peers/register",
+                        json={"node_url": peer_url},
+                    )
+            except httpx.HTTPError:
+                pass
+
+
+async def discovery_loop() -> None:
+    while True:
+        try:
+            for peer in list(SEED_PEERS | KNOWN_PEERS):
+                if peer == NODE_URL:
+                    continue
+                ok = await register_self(peer)
+                if not ok:
+                    ok = await ping_peer(peer)
+                if ok and peer not in SYNCED_PEERS:
+                    if await sync_existing_to_peer(peer):
+                        SYNCED_PEERS.add(peer)
+        except Exception:
+            pass
+        await asyncio.sleep(2)
 
 
 async def fetch_block_from_peer(cid: str) -> bytes:
@@ -306,70 +452,11 @@ async def replicate_file_to_peers(
             await push_block_to_peer(peer, cid, data)
 
 
-async def sync_existing_to_peer(peer: str) -> None:
-    try:
-        if USE_DB:
-            with db_connect() as conn:
-                m_rows = conn.execute(
-                    "SELECT cid, data FROM manifests WHERE node_url = %s",
-                    (NODE_URL,),
-                ).fetchall()
-                b_rows = conn.execute(
-                    "SELECT cid, data FROM blocks WHERE node_url = %s",
-                    (NODE_URL,),
-                ).fetchall()
-                manifests = [
-                    (cid, data if isinstance(data, dict) else json.loads(data))
-                    for cid, data in m_rows
-                ]
-                blocks = [(cid, bytes(data)) for cid, data in b_rows]
-        else:
-            manifests = [
-                (p.stem, json.loads(p.read_text(encoding="utf-8")))
-                for p in MANIFESTS_DIR.glob("*.json")
-            ]
-            blocks = [
-                (p.stem, p.read_bytes())
-                for p in BLOCKS_DIR.glob("*.bin")
-            ]
-
-        for cid, manifest in manifests:
-            await push_manifest_to_peer(peer, cid, manifest)
-        for cid, data in blocks:
-            await push_block_to_peer(peer, cid, data)
-    except Exception:
-        pass
-
-
-async def heartbeat_loop():
-    while True:
-        try:
-            if USE_DB:
-                with db_connect() as conn:
-                    conn.execute(
-                        """
-                        INSERT INTO nodes (node_url, last_seen)
-                        VALUES (%s, NOW())
-                        ON CONFLICT (node_url) DO UPDATE SET last_seen = NOW()
-                        """,
-                        (NODE_URL,),
-                    )
-                active = set(get_active_peers())
-                PEERS.clear()
-                PEERS.update(active)
-                new_peers = active - KNOWN_PEERS
-                for peer in new_peers:
-                    KNOWN_PEERS.add(peer)
-                    await sync_existing_to_peer(peer)
-        except Exception:
-            pass
-        await asyncio.sleep(2)
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    task = asyncio.create_task(heartbeat_loop())
+    load_peers_from_db()
+    task = asyncio.create_task(discovery_loop())
     try:
         yield
     finally:
@@ -433,9 +520,19 @@ async def put_block(cid: str, request: Request):
     return {"ok": True}
 
 
+@app.post("/peers/register")
+async def register_peer(payload: dict):
+    peer_url = str(payload.get("node_url", "")).strip().rstrip("/")
+    if not peer_url or peer_url == NODE_URL:
+        raise HTTPException(status_code=400, detail="invalid node_url")
+    is_new = add_known_peer(peer_url)
+    asyncio.create_task(handle_new_peer(peer_url, is_new))
+    return {"ok": True, "peers": sorted(KNOWN_PEERS - {NODE_URL})}
+
+
 @app.get("/peers")
 async def get_peers():
-    return {"node": NODE_URL, "peers": get_active_peers()}
+    return {"node": NODE_URL, "peers": sorted(KNOWN_PEERS - {NODE_URL})}
 
 
 @app.get("/health")
