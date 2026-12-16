@@ -1,0 +1,53 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ipfs
+      POSTGRES_PASSWORD: ipfs
+      POSTGRES_DB: ipfs
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ipfs"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
+  node1:
+    build: .
+    command: uvicorn node:app --host 0.0.0.0 --port 8000
+    environment:
+      IPFS_DATA_DIR: /data
+      CHUNK_SIZE: "256"
+      DATABASE_URL: postgresql://ipfs:ipfs@db:5432/ipfs
+      NODE_URL: http://node1:8000
+    ports:
+      - "8001:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  node2:
+    build: .
+    command: uvicorn node:app --host 0.0.0.0 --port 8000
+    environment:
+      IPFS_DATA_DIR: /data
+      CHUNK_SIZE: "256"
+      DATABASE_URL: postgresql://ipfs:ipfs@db:5432/ipfs
+      NODE_URL: http://node2:8000
+    ports:
+      - "8002:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  uploader:
+    build: .
+    command: uvicorn uploader:app --host 0.0.0.0 --port 8000
+    environment:
+      IPFS_NODE_URL: http://node1:8000
+    ports:
+      - "8003:8000"
+    depends_on:
+      - node1
+      - node2
